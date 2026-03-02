@@ -1,0 +1,1408 @@
+-- Partners pack
+
+-- Creates: ingest, stg, err, core, util
+
+CREATE SCHEMA IF NOT EXISTS ingest;
+CREATE SCHEMA IF NOT EXISTS stg;
+CREATE SCHEMA IF NOT EXISTS err;
+CREATE SCHEMA IF NOT EXISTS core;
+CREATE SCHEMA IF NOT EXISTS util;
+
+-- 1) Batch tracking
+CREATE TABLE IF NOT EXISTS ingest.batch (
+  batch_id     BIGSERIAL PRIMARY KEY,
+  entity       TEXT NOT NULL,              -- e.g., 'customers' or 'vendors'
+  source_file  TEXT NOT NULL,
+  started_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  ended_at     TIMESTAMPTZ,
+  status       TEXT NOT NULL DEFAULT 'RUNNING',  -- RUNNING / SUCCESS / COMPLETED_WITH_ERRORS / FAILED
+  rows_in      INT DEFAULT 0,
+  rows_valid   INT DEFAULT 0,
+  rows_error   INT DEFAULT 0,
+  notes        TEXT
+);
+
+-- 2) Small helpers to normalize dirty values
+CREATE OR REPLACE FUNCTION util.to_numeric(p_text TEXT)
+RETURNS NUMERIC
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT CASE
+    WHEN p_text IS NULL OR btrim(p_text) = '' THEN NULL
+    ELSE NULLIF(regexp_replace(p_text, '[^0-9\.\-]', '', 'g'), '')::numeric
+  END;
+$$;
+
+CREATE OR REPLACE FUNCTION util.to_bool(p_text TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT CASE
+    WHEN p_text IS NULL OR btrim(p_text) = '' THEN NULL
+    WHEN upper(btrim(p_text)) IN ('Y','YES','TRUE','T','1') THEN TRUE
+    WHEN upper(btrim(p_text)) IN ('N','NO','FALSE','F','0') THEN FALSE
+    ELSE NULL
+  END;
+$$;
+
+-- 3) STAGING tables (store mostly as TEXT so dirty exports load without drama)
+CREATE TABLE IF NOT EXISTS stg.customer_stage (
+  batch_id BIGINT NOT NULL REFERENCES ingest.batch(batch_id),
+  row_num  INT NOT NULL,
+  source_file TEXT NOT NULL,
+  ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  customer_id TEXT,
+  company_name TEXT,
+  primary_contact TEXT,
+  email TEXT,
+  phone TEXT,
+  billto_street TEXT,
+  billto_city TEXT,
+  billto_state TEXT,
+  billto_zip TEXT,
+  shipto_sameasbillto TEXT,
+  payment_terms TEXT,
+  credit_limit_usd TEXT,
+  tax_exempt TEXT
+);
+
+CREATE TABLE IF NOT EXISTS stg.vendor_stage (
+  batch_id BIGINT NOT NULL REFERENCES ingest.batch(batch_id),
+  row_num  INT NOT NULL,
+  source_file TEXT NOT NULL,
+  ingested_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  vendor_id TEXT,
+  vendor_name TEXT,
+  primary_contact TEXT,
+  email TEXT,
+  phone TEXT,
+  street TEXT,
+  city TEXT,
+  state TEXT,
+  zip TEXT,
+  payment_terms TEXT,
+  leadtimedays TEXT,
+  preferredvendor TEXT
+);
+
+-- 4) ERROR tables
+CREATE TABLE IF NOT EXISTS err.customer_err (
+  batch_id BIGINT NOT NULL,
+  row_num  INT NOT NULL,
+  source_file TEXT NOT NULL,
+  error_code TEXT NOT NULL,
+  error_message TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  customer_id TEXT,
+  company_name TEXT,
+  primary_contact TEXT,
+  email TEXT,
+  phone TEXT,
+  billto_street TEXT,
+  billto_city TEXT,
+  billto_state TEXT,
+  billto_zip TEXT,
+  shipto_sameasbillto TEXT,
+  payment_terms TEXT,
+  credit_limit_usd TEXT,
+  tax_exempt TEXT
+);
+
+CREATE TABLE IF NOT EXISTS err.vendor_err (
+  batch_id BIGINT NOT NULL,
+  row_num  INT NOT NULL,
+  source_file TEXT NOT NULL,
+  error_code TEXT NOT NULL,
+  error_message TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  vendor_id TEXT,
+  vendor_name TEXT,
+  primary_contact TEXT,
+  email TEXT,
+  phone TEXT,
+  street TEXT,
+  city TEXT,
+  state TEXT,
+  zip TEXT,
+  payment_terms TEXT,
+  leadtimedays TEXT,
+  preferredvendor TEXT
+);
+
+-- 5) CORE tables (typed, constrained)
+CREATE TABLE IF NOT EXISTS core.customer (
+  customer_id TEXT PRIMARY KEY,
+  company_name TEXT NOT NULL,
+  primary_contact TEXT,
+  email TEXT,
+  phone TEXT,
+  billto_street TEXT,
+  billto_city TEXT,
+  billto_state TEXT,
+  billto_zip TEXT,
+  shipto_sameasbillto BOOLEAN,
+  payment_terms TEXT,
+  credit_limit_usd NUMERIC,
+  tax_exempt BOOLEAN,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS core.vendor (
+  vendor_id TEXT PRIMARY KEY,
+  vendor_name TEXT NOT NULL,
+  primary_contact TEXT,
+  email TEXT,
+  phone TEXT,
+  street TEXT,
+  city TEXT,
+  state TEXT,
+  zip TEXT,
+  payment_terms TEXT,
+  leadtimedays INT,
+  preferredvendor BOOLEAN,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 6) Procedures: validate -> write errors -> upsert core -> update batch stats
+
+CREATE OR REPLACE PROCEDURE core.process_customers(p_batch_id BIGINT)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  -- push invalid rows to error table
+  INSERT INTO err.customer_err(
+    batch_id, row_num, source_file, error_code, error_message,
+    customer_id, company_name, primary_contact, email, phone,
+    billto_street, billto_city, billto_state, billto_zip,
+    shipto_sameasbillto, payment_terms, credit_limit_usd, tax_exempt
+  )
+  SELECT
+    s.batch_id,
+    s.row_num,
+    s.source_file,
+    'VALIDATION',
+    concat_ws(' | ',
+      CASE WHEN s.customer_id IS NULL OR btrim(s.customer_id) = '' THEN 'Missing CustomerID' END,
+      CASE WHEN s.company_name IS NULL OR btrim(s.company_name) = '' THEN 'Missing CompanyName' END,
+      CASE WHEN s.email IS NOT NULL AND btrim(s.email) <> '' AND s.email !~* '^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$'
+           THEN 'Invalid Email' END
+    ) AS error_message,
+    s.customer_id, s.company_name, s.primary_contact, s.email, s.phone,
+    s.billto_street, s.billto_city, s.billto_state, s.billto_zip,
+    s.shipto_sameasbillto, s.payment_terms, s.credit_limit_usd, s.tax_exempt
+  FROM stg.customer_stage s
+  WHERE s.batch_id = p_batch_id
+    AND (
+      s.customer_id IS NULL OR btrim(s.customer_id) = ''
+      OR s.company_name IS NULL OR btrim(s.company_name) = ''
+      OR (s.email IS NOT NULL AND btrim(s.email) <> '' AND s.email !~* '^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$')
+    );
+
+  -- upsert valid rows into core
+  INSERT INTO core.customer(
+    customer_id, company_name, primary_contact, email, phone,
+    billto_street, billto_city, billto_state, billto_zip,
+    shipto_sameasbillto, payment_terms, credit_limit_usd, tax_exempt, updated_at
+  )
+  SELECT
+    btrim(s.customer_id),
+    btrim(s.company_name),
+    NULLIF(btrim(s.primary_contact), ''),
+    NULLIF(lower(btrim(s.email)), ''),
+    NULLIF(btrim(s.phone), ''),
+    NULLIF(btrim(s.billto_street), ''),
+    NULLIF(btrim(s.billto_city), ''),
+    NULLIF(upper(btrim(s.billto_state)), ''),
+    NULLIF(btrim(s.billto_zip), ''),
+    util.to_bool(s.shipto_sameasbillto),
+    NULLIF(btrim(s.payment_terms), ''),
+    util.to_numeric(s.credit_limit_usd),
+    util.to_bool(s.tax_exempt),
+    now()
+  FROM stg.customer_stage s
+  WHERE s.batch_id = p_batch_id
+    AND NOT EXISTS (
+      SELECT 1 FROM err.customer_err e
+      WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+    )
+  ON CONFLICT (customer_id) DO UPDATE SET
+    company_name = EXCLUDED.company_name,
+    primary_contact = EXCLUDED.primary_contact,
+    email = EXCLUDED.email,
+    phone = EXCLUDED.phone,
+    billto_street = EXCLUDED.billto_street,
+    billto_city = EXCLUDED.billto_city,
+    billto_state = EXCLUDED.billto_state,
+    billto_zip = EXCLUDED.billto_zip,
+    shipto_sameasbillto = EXCLUDED.shipto_sameasbillto,
+    payment_terms = EXCLUDED.payment_terms,
+    credit_limit_usd = EXCLUDED.credit_limit_usd,
+    tax_exempt = EXCLUDED.tax_exempt,
+    updated_at = now();
+
+  -- update batch stats
+  WITH c AS (
+    SELECT
+      (SELECT count(*) FROM stg.customer_stage WHERE batch_id = p_batch_id) AS in_cnt,
+      (SELECT count(*) FROM err.customer_err  WHERE batch_id = p_batch_id) AS err_cnt
+  )
+  UPDATE ingest.batch b
+  SET
+    rows_in = c.in_cnt,
+    rows_error = c.err_cnt,
+    rows_valid = c.in_cnt - c.err_cnt,
+    ended_at = now(),
+    status = CASE WHEN c.err_cnt > 0 THEN 'COMPLETED_WITH_ERRORS' ELSE 'SUCCESS' END
+  FROM c
+  WHERE b.batch_id = p_batch_id;
+
+END $$;
+
+CREATE OR REPLACE PROCEDURE core.process_vendors(p_batch_id BIGINT)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  INSERT INTO err.vendor_err(
+    batch_id, row_num, source_file, error_code, error_message,
+    vendor_id, vendor_name, primary_contact, email, phone,
+    street, city, state, zip, payment_terms, leadtimedays, preferredvendor
+  )
+  SELECT
+    s.batch_id, s.row_num, s.source_file,
+    'VALIDATION',
+    concat_ws(' | ',
+      CASE WHEN s.vendor_id IS NULL OR btrim(s.vendor_id) = '' THEN 'Missing VendorID' END,
+      CASE WHEN s.vendor_name IS NULL OR btrim(s.vendor_name) = '' THEN 'Missing VendorName' END,
+      CASE WHEN s.email IS NOT NULL AND btrim(s.email) <> '' AND s.email !~* '^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$'
+           THEN 'Invalid Email' END,
+      CASE WHEN s.leadtimedays IS NOT NULL AND btrim(s.leadtimedays) <> '' AND util.to_numeric(s.leadtimedays) IS NULL
+           THEN 'Invalid LeadTimeDays' END
+    ),
+    s.vendor_id, s.vendor_name, s.primary_contact, s.email, s.phone,
+    s.street, s.city, s.state, s.zip, s.payment_terms, s.leadtimedays, s.preferredvendor
+  FROM stg.vendor_stage s
+  WHERE s.batch_id = p_batch_id
+    AND (
+      s.vendor_id IS NULL OR btrim(s.vendor_id) = ''
+      OR s.vendor_name IS NULL OR btrim(s.vendor_name) = ''
+      OR (s.email IS NOT NULL AND btrim(s.email) <> '' AND s.email !~* '^[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}$')
+      OR (s.leadtimedays IS NOT NULL AND btrim(s.leadtimedays) <> '' AND util.to_numeric(s.leadtimedays) IS NULL)
+    );
+
+  INSERT INTO core.vendor(
+    vendor_id, vendor_name, primary_contact, email, phone,
+    street, city, state, zip, payment_terms, leadtimedays, preferredvendor, updated_at
+  )
+  SELECT
+    btrim(s.vendor_id),
+    btrim(s.vendor_name),
+    NULLIF(btrim(s.primary_contact), ''),
+    NULLIF(lower(btrim(s.email)), ''),
+    NULLIF(btrim(s.phone), ''),
+    NULLIF(btrim(s.street), ''),
+    NULLIF(btrim(s.city), ''),
+    NULLIF(upper(btrim(s.state)), ''),
+    NULLIF(btrim(s.zip), ''),
+    NULLIF(btrim(s.payment_terms), ''),
+    CASE WHEN util.to_numeric(s.leadtimedays) IS NULL THEN NULL ELSE util.to_numeric(s.leadtimedays)::int END,
+    util.to_bool(s.preferredvendor),
+    now()
+  FROM stg.vendor_stage s
+  WHERE s.batch_id = p_batch_id
+    AND NOT EXISTS (
+      SELECT 1 FROM err.vendor_err e
+      WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+    )
+  ON CONFLICT (vendor_id) DO UPDATE SET
+    vendor_name = EXCLUDED.vendor_name,
+    primary_contact = EXCLUDED.primary_contact,
+    email = EXCLUDED.email,
+    phone = EXCLUDED.phone,
+    street = EXCLUDED.street,
+    city = EXCLUDED.city,
+    state = EXCLUDED.state,
+    zip = EXCLUDED.zip,
+    payment_terms = EXCLUDED.payment_terms,
+    leadtimedays = EXCLUDED.leadtimedays,
+    preferredvendor = EXCLUDED.preferredvendor,
+    updated_at = now();
+
+  WITH c AS (
+    SELECT
+      (SELECT count(*) FROM stg.vendor_stage WHERE batch_id = p_batch_id) AS in_cnt,
+      (SELECT count(*) FROM err.vendor_err  WHERE batch_id = p_batch_id) AS err_cnt
+  )
+  UPDATE ingest.batch b
+  SET
+    rows_in = c.in_cnt,
+    rows_error = c.err_cnt,
+    rows_valid = c.in_cnt - c.err_cnt,
+    ended_at = now(),
+    status = CASE WHEN c.err_cnt > 0 THEN 'COMPLETED_WITH_ERRORS' ELSE 'SUCCESS' END
+  FROM c
+  WHERE b.batch_id = p_batch_id;
+
+END $$;
+
+------------------------------------
+
+-- =========================
+-- ITEMS + BOM "PACK"
+-- (Run in Odoo DB: demo)
+-- =========================
+
+CREATE SCHEMA IF NOT EXISTS stg;
+CREATE SCHEMA IF NOT EXISTS err;
+CREATE SCHEMA IF NOT EXISTS core;
+CREATE SCHEMA IF NOT EXISTS util;
+CREATE SCHEMA IF NOT EXISTS ingest;
+
+-- Helper: parse messy dates (ISO, MM/DD/YYYY, MM/DD/YY, "Mon DD, YYYY", Excel serial)
+CREATE OR REPLACE FUNCTION util.to_date_any(p_text TEXT)
+RETURNS DATE
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  t TEXT;
+  n NUMERIC;
+BEGIN
+  IF p_text IS NULL OR btrim(p_text) = '' THEN
+    RETURN NULL;
+  END IF;
+
+  t := btrim(p_text);
+
+  -- ISO date
+  IF t ~ '^\d{4}-\d{2}-\d{2}$' THEN
+    RETURN t::date;
+  END IF;
+
+  -- Excel serial date (e.g. 45775)
+  IF t ~ '^\d+(\.\d+)?$' THEN
+    n := t::numeric;
+    RETURN (DATE '1899-12-30' + (n::int));
+  END IF;
+
+  -- Try common date formats
+  BEGIN
+    RETURN to_date(t, 'MM/DD/YYYY');
+  EXCEPTION WHEN OTHERS THEN
+    NULL;
+  END;
+
+  BEGIN
+    RETURN to_date(t, 'MM/DD/YY');
+  EXCEPTION WHEN OTHERS THEN
+    NULL;
+  END;
+
+  BEGIN
+    RETURN to_date(t, 'Mon DD, YYYY');
+  EXCEPTION WHEN OTHERS THEN
+    NULL;
+  END;
+
+  RETURN NULL;
+END $$;
+
+-- =========================
+-- STAGING (TEXT-first so dirty exports load)
+-- =========================
+CREATE TABLE IF NOT EXISTS stg.item_stage (
+  batch_id BIGINT NOT NULL REFERENCES ingest.batch(batch_id),
+  row_num  INT NOT NULL,
+  source_file  TEXT NOT NULL,
+  source_sheet TEXT,
+  ingested_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  sku TEXT,
+  productname TEXT,
+  producttype TEXT,
+  uom TEXT,
+  category TEXT,
+  salespriceusd TEXT,
+  standardcostusd TEXT,
+  tracking TEXT,
+  primaryvendorid TEXT,
+  minqty TEXT,
+  reorderqty TEXT,
+  leadtimedays TEXT,
+  active TEXT
+);
+
+CREATE TABLE IF NOT EXISTS stg.bom_stage (
+  batch_id BIGINT NOT NULL REFERENCES ingest.batch(batch_id),
+  row_num  INT NOT NULL,
+  source_file  TEXT NOT NULL,
+  source_sheet TEXT,
+  ingested_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  parentsku TEXT,
+  revision TEXT,
+  componentsku TEXT,
+  componentqty TEXT,
+  uom TEXT,
+  scrappct TEXT,
+  effectivedate TEXT,
+  notes TEXT
+);
+
+-- =========================
+-- ERROR TABLES
+-- =========================
+CREATE TABLE IF NOT EXISTS err.item_err (
+  batch_id BIGINT NOT NULL,
+  row_num  INT NOT NULL,
+  source_file TEXT NOT NULL,
+  error_code TEXT NOT NULL,
+  error_message TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  sku TEXT,
+  productname TEXT,
+  producttype TEXT,
+  uom TEXT,
+  category TEXT,
+  salespriceusd TEXT,
+  standardcostusd TEXT,
+  tracking TEXT,
+  primaryvendorid TEXT,
+  minqty TEXT,
+  reorderqty TEXT,
+  leadtimedays TEXT,
+  active TEXT
+);
+
+CREATE TABLE IF NOT EXISTS err.bom_err (
+  batch_id BIGINT NOT NULL,
+  row_num  INT NOT NULL,
+  source_file TEXT NOT NULL,
+  error_code TEXT NOT NULL,
+  error_message TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  parentsku TEXT,
+  revision TEXT,
+  componentsku TEXT,
+  componentqty TEXT,
+  uom TEXT,
+  scrappct TEXT,
+  effectivedate TEXT,
+  notes TEXT
+);
+
+-- =========================
+-- CORE TABLES (typed + constrained)
+-- =========================
+CREATE TABLE IF NOT EXISTS core.item (
+  sku TEXT PRIMARY KEY,
+  product_name TEXT NOT NULL,
+  product_type TEXT,
+  uom TEXT,
+  category TEXT,
+  sales_price_usd NUMERIC,
+  standard_cost_usd NUMERIC,
+  tracking TEXT,
+  primary_vendor_id TEXT,
+  min_qty NUMERIC,
+  reorder_qty NUMERIC,
+  lead_time_days INT,
+  active BOOLEAN,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS core.bom_header (
+  bom_id BIGSERIAL PRIMARY KEY,
+  parent_sku TEXT NOT NULL,
+  revision TEXT NOT NULL,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(parent_sku, revision)
+);
+
+CREATE TABLE IF NOT EXISTS core.bom_line (
+  bom_id BIGINT NOT NULL REFERENCES core.bom_header(bom_id) ON DELETE CASCADE,
+  line_num INT NOT NULL,
+  component_sku TEXT NOT NULL,
+  component_qty NUMERIC NOT NULL,
+  uom TEXT,
+  scrap_pct NUMERIC,
+  effective_date DATE,
+  notes TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(bom_id, component_sku)
+);
+
+-- =========================
+-- PROCEDURE: ITEMS
+-- =========================
+CREATE OR REPLACE PROCEDURE core.process_items(p_batch_id BIGINT)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  -- Route invalid rows to err (required fields + numeric sanity)
+  INSERT INTO err.item_err(
+    batch_id, row_num, source_file, error_code, error_message,
+    sku, productname, producttype, uom, category,
+    salespriceusd, standardcostusd, tracking, primaryvendorid,
+    minqty, reorderqty, leadtimedays, active
+  )
+  SELECT
+    s.batch_id, s.row_num, s.source_file,
+    'VALIDATION',
+    concat_ws(' | ',
+      CASE WHEN s.sku IS NULL OR btrim(s.sku) = '' THEN 'Missing SKU' END,
+      CASE WHEN s.productname IS NULL OR btrim(s.productname) = '' THEN 'Missing ProductName' END,
+      CASE WHEN btrim(coalesce(s.salespriceusd,'')) <> '' AND upper(btrim(s.salespriceusd)) NOT IN ('TBD','N/A','NA')
+            AND util.to_numeric(s.salespriceusd) IS NULL THEN 'Invalid SalesPriceUSD' END,
+      CASE WHEN btrim(coalesce(s.standardcostusd,'')) <> '' AND upper(btrim(s.standardcostusd)) NOT IN ('TBD','N/A','NA')
+            AND util.to_numeric(s.standardcostusd) IS NULL THEN 'Invalid StandardCostUSD' END,
+      CASE WHEN btrim(coalesce(s.leadtimedays,'')) <> '' AND upper(btrim(s.leadtimedays)) NOT IN ('TBD','N/A','NA')
+            AND util.to_numeric(s.leadtimedays) IS NULL THEN 'Invalid LeadTimeDays' END,
+      CASE WHEN btrim(coalesce(s.active,'')) <> '' AND util.to_bool(s.active) IS NULL
+            AND upper(btrim(s.active)) NOT IN ('TBD','N/A','NA') THEN 'Invalid Active flag' END
+    ),
+    s.sku, s.productname, s.producttype, s.uom, s.category,
+    s.salespriceusd, s.standardcostusd, s.tracking, s.primaryvendorid,
+    s.minqty, s.reorderqty, s.leadtimedays, s.active
+  FROM stg.item_stage s
+  WHERE s.batch_id = p_batch_id
+    AND (
+      s.sku IS NULL OR btrim(s.sku) = ''
+      OR s.productname IS NULL OR btrim(s.productname) = ''
+      OR (btrim(coalesce(s.salespriceusd,'')) <> '' AND upper(btrim(s.salespriceusd)) NOT IN ('TBD','N/A','NA')
+          AND util.to_numeric(s.salespriceusd) IS NULL)
+      OR (btrim(coalesce(s.standardcostusd,'')) <> '' AND upper(btrim(s.standardcostusd)) NOT IN ('TBD','N/A','NA')
+          AND util.to_numeric(s.standardcostusd) IS NULL)
+      OR (btrim(coalesce(s.leadtimedays,'')) <> '' AND upper(btrim(s.leadtimedays)) NOT IN ('TBD','N/A','NA')
+          AND util.to_numeric(s.leadtimedays) IS NULL)
+      OR (btrim(coalesce(s.active,'')) <> '' AND util.to_bool(s.active) IS NULL
+          AND upper(btrim(s.active)) NOT IN ('TBD','N/A','NA'))
+    );
+
+  -- Upsert valid rows into core.item
+  INSERT INTO core.item(
+    sku, product_name, product_type, uom, category,
+    sales_price_usd, standard_cost_usd, tracking, primary_vendor_id,
+    min_qty, reorder_qty, lead_time_days, active, updated_at
+  )
+  SELECT
+    upper(btrim(s.sku)),
+    btrim(s.productname),
+    NULLIF(btrim(s.producttype), ''),
+    NULLIF(upper(btrim(s.uom)), ''),
+    NULLIF(btrim(s.category), ''),
+    CASE WHEN upper(btrim(coalesce(s.salespriceusd,''))) IN ('TBD','N/A','NA','') THEN NULL ELSE util.to_numeric(s.salespriceusd) END,
+    CASE WHEN upper(btrim(coalesce(s.standardcostusd,''))) IN ('TBD','N/A','NA','') THEN NULL ELSE util.to_numeric(s.standardcostusd) END,
+    CASE
+      WHEN s.tracking ILIKE '%serial%' THEN 'SERIAL'
+      WHEN s.tracking ILIKE '%lot%' THEN 'LOT'
+      ELSE NULLIF(upper(btrim(s.tracking)), '')
+    END,
+    NULLIF(upper(btrim(s.primaryvendorid)), ''),
+    CASE WHEN upper(btrim(coalesce(s.minqty,''))) IN ('TBD','N/A','NA','') THEN NULL ELSE util.to_numeric(s.minqty) END,
+    CASE WHEN upper(btrim(coalesce(s.reorderqty,''))) IN ('TBD','N/A','NA','') THEN NULL ELSE util.to_numeric(s.reorderqty) END,
+    CASE
+      WHEN upper(btrim(coalesce(s.leadtimedays,''))) IN ('TBD','N/A','NA','') THEN NULL
+      ELSE util.to_numeric(s.leadtimedays)::int
+    END,
+    CASE WHEN btrim(coalesce(s.active,'')) = '' THEN NULL ELSE util.to_bool(s.active) END,
+    now()
+  FROM stg.item_stage s
+  WHERE s.batch_id = p_batch_id
+    AND NOT EXISTS (
+      SELECT 1 FROM err.item_err e
+      WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+    )
+  ON CONFLICT (sku) DO UPDATE SET
+    product_name = EXCLUDED.product_name,
+    product_type = EXCLUDED.product_type,
+    uom = EXCLUDED.uom,
+    category = EXCLUDED.category,
+    sales_price_usd = EXCLUDED.sales_price_usd,
+    standard_cost_usd = EXCLUDED.standard_cost_usd,
+    tracking = EXCLUDED.tracking,
+    primary_vendor_id = EXCLUDED.primary_vendor_id,
+    min_qty = EXCLUDED.min_qty,
+    reorder_qty = EXCLUDED.reorder_qty,
+    lead_time_days = EXCLUDED.lead_time_days,
+    active = EXCLUDED.active,
+    updated_at = now();
+
+  -- Update batch stats
+  WITH c AS (
+    SELECT
+      (SELECT count(*) FROM stg.item_stage WHERE batch_id = p_batch_id) AS in_cnt,
+      (SELECT count(*) FROM err.item_err  WHERE batch_id = p_batch_id) AS err_cnt
+  )
+  UPDATE ingest.batch b
+  SET
+    rows_in = c.in_cnt,
+    rows_error = c.err_cnt,
+    rows_valid = c.in_cnt - c.err_cnt,
+    ended_at = now(),
+    status = CASE WHEN c.err_cnt > 0 THEN 'COMPLETED_WITH_ERRORS' ELSE 'SUCCESS' END
+  FROM c
+  WHERE b.batch_id = p_batch_id;
+
+END $$;
+
+-- =========================
+-- PROCEDURE: BOM
+-- =========================
+CREATE OR REPLACE PROCEDURE core.process_bom(p_batch_id BIGINT)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  -- Validate + route bad rows to error (required + qty + date + item existence)
+  INSERT INTO err.bom_err(
+    batch_id, row_num, source_file, error_code, error_message,
+    parentsku, revision, componentsku, componentqty, uom, scrappct, effectivedate, notes
+  )
+  SELECT
+    s.batch_id, s.row_num, s.source_file,
+    'VALIDATION',
+    concat_ws(' | ',
+      CASE WHEN s.parentsku IS NULL OR btrim(s.parentsku) = '' THEN 'Missing ParentSKU' END,
+      CASE WHEN s.revision IS NULL OR btrim(s.revision) = '' THEN 'Missing Revision' END,
+      CASE WHEN s.componentsku IS NULL OR btrim(s.componentsku) = '' THEN 'Missing ComponentSKU' END,
+      CASE WHEN util.to_numeric(s.componentqty) IS NULL THEN 'Invalid ComponentQty' END,
+      CASE WHEN util.to_numeric(s.componentqty) IS NOT NULL AND util.to_numeric(s.componentqty) <= 0 THEN 'ComponentQty must be > 0' END,
+      CASE WHEN btrim(coalesce(s.effectivedate,'')) <> '' AND util.to_date_any(s.effectivedate) IS NULL THEN 'Invalid EffectiveDate' END,
+      CASE WHEN NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.parentsku))) THEN 'ParentSKU not found in core.item' END,
+      CASE WHEN NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.componentsku))) THEN 'ComponentSKU not found in core.item' END
+    ),
+    s.parentsku, s.revision, s.componentsku, s.componentqty, s.uom, s.scrappct, s.effectivedate, s.notes
+  FROM stg.bom_stage s
+  WHERE s.batch_id = p_batch_id
+    AND (
+      s.parentsku IS NULL OR btrim(s.parentsku) = ''
+      OR s.revision IS NULL OR btrim(s.revision) = ''
+      OR s.componentsku IS NULL OR btrim(s.componentsku) = ''
+      OR util.to_numeric(s.componentqty) IS NULL
+      OR (util.to_numeric(s.componentqty) IS NOT NULL AND util.to_numeric(s.componentqty) <= 0)
+      OR (btrim(coalesce(s.effectivedate,'')) <> '' AND util.to_date_any(s.effectivedate) IS NULL)
+      OR NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.parentsku)))
+      OR NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.componentsku)))
+    );
+
+  -- Upsert headers for valid rows
+  INSERT INTO core.bom_header(parent_sku, revision, updated_at)
+  SELECT DISTINCT
+    upper(btrim(s.parentsku)),
+    upper(btrim(s.revision)),
+    now()
+  FROM stg.bom_stage s
+  WHERE s.batch_id = p_batch_id
+    AND NOT EXISTS (
+      SELECT 1 FROM err.bom_err e
+      WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+    )
+  ON CONFLICT (parent_sku, revision) DO UPDATE
+  SET updated_at = now();
+
+  -- Upsert lines (line_num generated per parent+rev)
+  WITH valid_lines AS (
+    SELECT
+      upper(btrim(s.parentsku)) AS parent_sku,
+      upper(btrim(s.revision)) AS revision,
+      upper(btrim(s.componentsku)) AS component_sku,
+      util.to_numeric(s.componentqty) AS component_qty,
+      NULLIF(upper(btrim(s.uom)), '') AS uom,
+      util.to_numeric(s.scrappct) AS scrap_pct,
+      util.to_date_any(s.effectivedate) AS effective_date,
+      NULLIF(btrim(s.notes), '') AS notes,
+      row_number() OVER (
+        PARTITION BY upper(btrim(s.parentsku)), upper(btrim(s.revision))
+        ORDER BY s.row_num
+      ) AS line_num
+    FROM stg.bom_stage s
+    WHERE s.batch_id = p_batch_id
+      AND NOT EXISTS (
+        SELECT 1 FROM err.bom_err e
+        WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+      )
+  )
+  INSERT INTO core.bom_line(
+    bom_id, line_num, component_sku, component_qty, uom, scrap_pct, effective_date, notes, updated_at
+  )
+  SELECT
+    h.bom_id,
+    v.line_num,
+    v.component_sku,
+    v.component_qty,
+    v.uom,
+    v.scrap_pct,
+    v.effective_date,
+    v.notes,
+    now()
+  FROM valid_lines v
+  JOIN core.bom_header h
+    ON h.parent_sku = v.parent_sku
+   AND h.revision = v.revision
+  ON CONFLICT (bom_id, component_sku) DO UPDATE SET
+    line_num = EXCLUDED.line_num,
+    component_qty = EXCLUDED.component_qty,
+    uom = EXCLUDED.uom,
+    scrap_pct = EXCLUDED.scrap_pct,
+    effective_date = EXCLUDED.effective_date,
+    notes = EXCLUDED.notes,
+    updated_at = now();
+
+  -- Update batch stats
+  WITH c AS (
+    SELECT
+      (SELECT count(*) FROM stg.bom_stage WHERE batch_id = p_batch_id) AS in_cnt,
+      (SELECT count(*) FROM err.bom_err  WHERE batch_id = p_batch_id) AS err_cnt
+  )
+  UPDATE ingest.batch b
+  SET
+    rows_in = c.in_cnt,
+    rows_error = c.err_cnt,
+    rows_valid = c.in_cnt - c.err_cnt,
+    ended_at = now(),
+    status = CASE WHEN c.err_cnt > 0 THEN 'COMPLETED_WITH_ERRORS' ELSE 'SUCCESS' END
+  FROM c
+  WHERE b.batch_id = p_batch_id;
+
+END $$;
+
+----------------------------------
+
+-- ==========================================
+-- PACK B: Inventory + Purchase Orders + Sales Orders
+-- Run inside your Odoo DB (demo)
+-- ==========================================
+
+CREATE SCHEMA IF NOT EXISTS ingest;
+CREATE SCHEMA IF NOT EXISTS stg;
+CREATE SCHEMA IF NOT EXISTS err;
+CREATE SCHEMA IF NOT EXISTS core;
+CREATE SCHEMA IF NOT EXISTS util;
+
+-- Safety: batch table (if you already created it, this does nothing)
+CREATE TABLE IF NOT EXISTS ingest.batch (
+  batch_id     BIGSERIAL PRIMARY KEY,
+  entity       TEXT NOT NULL,
+  source_file  TEXT NOT NULL,
+  started_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  ended_at     TIMESTAMPTZ,
+  status       TEXT NOT NULL DEFAULT 'RUNNING',  -- RUNNING / SUCCESS / COMPLETED_WITH_ERRORS / FAILED
+  rows_in      INT DEFAULT 0,
+  rows_valid   INT DEFAULT 0,
+  rows_error   INT DEFAULT 0,
+  notes        TEXT
+);
+
+-- Helpers (if you already created these, leave them; keeping here is harmless)
+CREATE OR REPLACE FUNCTION util.to_numeric(p_text TEXT)
+RETURNS NUMERIC
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT CASE
+    WHEN p_text IS NULL OR btrim(p_text) = '' THEN NULL
+    ELSE NULLIF(regexp_replace(p_text, '[^0-9\.\-]', '', 'g'), '')::numeric
+  END;
+$$;
+
+CREATE OR REPLACE FUNCTION util.to_bool(p_text TEXT)
+RETURNS BOOLEAN
+LANGUAGE sql
+IMMUTABLE
+AS $$
+  SELECT CASE
+    WHEN p_text IS NULL OR btrim(p_text) = '' THEN NULL
+    WHEN upper(btrim(p_text)) IN ('Y','YES','TRUE','T','1') THEN TRUE
+    WHEN upper(btrim(p_text)) IN ('N','NO','FALSE','F','0') THEN FALSE
+    ELSE NULL
+  END;
+$$;
+
+CREATE OR REPLACE FUNCTION util.to_date_any(p_text TEXT)
+RETURNS DATE
+LANGUAGE plpgsql
+IMMUTABLE
+AS $$
+DECLARE
+  t TEXT;
+  n NUMERIC;
+BEGIN
+  IF p_text IS NULL OR btrim(p_text) = '' THEN
+    RETURN NULL;
+  END IF;
+
+  t := btrim(p_text);
+
+  IF t ~ '^\d{4}-\d{2}-\d{2}$' THEN
+    RETURN t::date;
+  END IF;
+
+  -- Excel serial date
+  IF t ~ '^\d+(\.\d+)?$' THEN
+    n := t::numeric;
+    RETURN (DATE '1899-12-30' + (n::int));
+  END IF;
+
+  BEGIN
+    RETURN to_date(t, 'MM/DD/YYYY');
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END;
+
+  BEGIN
+    RETURN to_date(t, 'MM/DD/YY');
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END;
+
+  BEGIN
+    RETURN to_date(t, 'Mon DD, YYYY');
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END;
+
+  RETURN NULL;
+END $$;
+
+-- ==========================================
+-- 1) INVENTORY ON HAND
+-- ==========================================
+CREATE TABLE IF NOT EXISTS stg.inventory_stage (
+  batch_id BIGINT NOT NULL REFERENCES ingest.batch(batch_id),
+  row_num  INT NOT NULL,
+  source_file  TEXT NOT NULL,
+  source_sheet TEXT,
+  ingested_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  warehouse TEXT,
+  location  TEXT,
+  sku       TEXT,
+  lotorserial TEXT,
+  qtyonhand TEXT,
+  uom       TEXT,
+  unitcostusd TEXT,
+  lastcountdate TEXT
+);
+
+CREATE TABLE IF NOT EXISTS err.inventory_err (
+  batch_id BIGINT NOT NULL,
+  row_num  INT NOT NULL,
+  source_file TEXT NOT NULL,
+  error_code TEXT NOT NULL,
+  error_message TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  warehouse TEXT,
+  location  TEXT,
+  sku       TEXT,
+  lotorserial TEXT,
+  qtyonhand TEXT,
+  uom       TEXT,
+  unitcostusd TEXT,
+  lastcountdate TEXT
+);
+
+CREATE TABLE IF NOT EXISTS core.inventory_on_hand (
+  warehouse TEXT NOT NULL,
+  location  TEXT NOT NULL,
+  sku       TEXT NOT NULL,
+  lot_or_serial TEXT NOT NULL DEFAULT '',
+  qty_on_hand NUMERIC NOT NULL,
+  uom TEXT,
+  unit_cost_usd NUMERIC,
+  last_count_date DATE,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (warehouse, location, sku, lot_or_serial)
+);
+
+CREATE OR REPLACE PROCEDURE core.process_inventory(p_batch_id BIGINT)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  -- route invalid rows to err
+  INSERT INTO err.inventory_err(
+    batch_id, row_num, source_file, error_code, error_message,
+    warehouse, location, sku, lotorserial, qtyonhand, uom, unitcostusd, lastcountdate
+  )
+  SELECT
+    s.batch_id, s.row_num, s.source_file,
+    'VALIDATION',
+    concat_ws(' | ',
+      CASE WHEN s.warehouse IS NULL OR btrim(s.warehouse) = '' THEN 'Missing Warehouse' END,
+      CASE WHEN s.location  IS NULL OR btrim(s.location)  = '' THEN 'Missing Location' END,
+      CASE WHEN s.sku       IS NULL OR btrim(s.sku)       = '' THEN 'Missing SKU' END,
+      CASE WHEN util.to_numeric(s.qtyonhand) IS NULL THEN 'Invalid QtyOnHand' END,
+      CASE WHEN util.to_numeric(s.qtyonhand) IS NOT NULL AND util.to_numeric(s.qtyonhand) < 0 THEN 'QtyOnHand must be >= 0' END,
+      CASE WHEN btrim(coalesce(s.unitcostusd,'')) <> '' AND util.to_numeric(s.unitcostusd) IS NULL THEN 'Invalid UnitCostUSD' END,
+      CASE WHEN btrim(coalesce(s.lastcountdate,'')) <> '' AND util.to_date_any(s.lastcountdate) IS NULL THEN 'Invalid LastCountDate' END,
+      CASE WHEN NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.sku))) THEN 'SKU not found in core.item' END
+    ),
+    s.warehouse, s.location, s.sku, s.lotorserial, s.qtyonhand, s.uom, s.unitcostusd, s.lastcountdate
+  FROM stg.inventory_stage s
+  WHERE s.batch_id = p_batch_id
+    AND (
+      s.warehouse IS NULL OR btrim(s.warehouse) = ''
+      OR s.location IS NULL OR btrim(s.location) = ''
+      OR s.sku IS NULL OR btrim(s.sku) = ''
+      OR util.to_numeric(s.qtyonhand) IS NULL
+      OR (util.to_numeric(s.qtyonhand) IS NOT NULL AND util.to_numeric(s.qtyonhand) < 0)
+      OR (btrim(coalesce(s.unitcostusd,'')) <> '' AND util.to_numeric(s.unitcostusd) IS NULL)
+      OR (btrim(coalesce(s.lastcountdate,'')) <> '' AND util.to_date_any(s.lastcountdate) IS NULL)
+      OR NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.sku)))
+    );
+
+  -- upsert valid rows
+  INSERT INTO core.inventory_on_hand(
+    warehouse, location, sku, lot_or_serial, qty_on_hand, uom, unit_cost_usd, last_count_date, updated_at
+  )
+  SELECT
+    upper(btrim(s.warehouse)),
+    btrim(s.location),
+    upper(btrim(s.sku)),
+    CASE
+      WHEN s.lotorserial IS NULL THEN ''
+      WHEN lower(btrim(s.lotorserial)) IN ('nan','none','null','') THEN ''
+      ELSE btrim(s.lotorserial)
+    END,
+    util.to_numeric(s.qtyonhand),
+    NULLIF(upper(btrim(s.uom)), ''),
+    util.to_numeric(NULLIF(btrim(s.unitcostusd), '')),
+    util.to_date_any(NULLIF(btrim(s.lastcountdate), '')),
+    now()
+  FROM stg.inventory_stage s
+  WHERE s.batch_id = p_batch_id
+    AND NOT EXISTS (
+      SELECT 1 FROM err.inventory_err e
+      WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+    )
+  ON CONFLICT (warehouse, location, sku, lot_or_serial) DO UPDATE SET
+    qty_on_hand = EXCLUDED.qty_on_hand,
+    uom = EXCLUDED.uom,
+    unit_cost_usd = EXCLUDED.unit_cost_usd,
+    last_count_date = EXCLUDED.last_count_date,
+    updated_at = now();
+
+  -- batch stats
+  WITH c AS (
+    SELECT
+      (SELECT count(*) FROM stg.inventory_stage WHERE batch_id = p_batch_id) AS in_cnt,
+      (SELECT count(*) FROM err.inventory_err  WHERE batch_id = p_batch_id) AS err_cnt
+  )
+  UPDATE ingest.batch b
+  SET rows_in = c.in_cnt,
+      rows_error = c.err_cnt,
+      rows_valid = c.in_cnt - c.err_cnt,
+      ended_at = now(),
+      status = CASE WHEN c.err_cnt > 0 THEN 'COMPLETED_WITH_ERRORS' ELSE 'SUCCESS' END
+  FROM c
+  WHERE b.batch_id = p_batch_id;
+
+END $$;
+
+-- ==========================================
+-- 2) PURCHASE ORDERS (Header + Lines)
+-- ==========================================
+CREATE TABLE IF NOT EXISTS stg.po_line_stage (
+  batch_id BIGINT NOT NULL REFERENCES ingest.batch(batch_id),
+  row_num  INT NOT NULL,
+  source_file  TEXT NOT NULL,
+  source_sheet TEXT,
+  ingested_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  po_number TEXT,
+  vendorid TEXT,
+  vendorname TEXT,
+  po_date TEXT,
+  expected_receipt_date TEXT,
+  status TEXT,
+  line TEXT,
+  sku TEXT,
+  description TEXT,
+  qtyordered TEXT,
+  qtyreceived TEXT,
+  unitpriceusd TEXT,
+  warehouse TEXT,
+  receiptref TEXT
+);
+
+CREATE TABLE IF NOT EXISTS err.po_line_err (
+  batch_id BIGINT NOT NULL,
+  row_num  INT NOT NULL,
+  source_file TEXT NOT NULL,
+  error_code TEXT NOT NULL,
+  error_message TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  po_number TEXT,
+  vendorid TEXT,
+  vendorname TEXT,
+  po_date TEXT,
+  expected_receipt_date TEXT,
+  status TEXT,
+  line TEXT,
+  sku TEXT,
+  description TEXT,
+  qtyordered TEXT,
+  qtyreceived TEXT,
+  unitpriceusd TEXT,
+  warehouse TEXT,
+  receiptref TEXT
+);
+
+CREATE TABLE IF NOT EXISTS core.purchase_order_header (
+  po_number TEXT PRIMARY KEY,
+  vendor_id TEXT NOT NULL,
+  vendor_name TEXT,
+  po_date DATE,
+  expected_receipt_date DATE,
+  status TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS core.purchase_order_line (
+  po_number TEXT NOT NULL REFERENCES core.purchase_order_header(po_number) ON DELETE CASCADE,
+  line INT NOT NULL,
+  sku TEXT NOT NULL,
+  description TEXT,
+  qty_ordered NUMERIC NOT NULL,
+  qty_received NUMERIC,
+  unit_price_usd NUMERIC,
+  warehouse TEXT,
+  receipt_ref TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (po_number, line)
+);
+
+CREATE OR REPLACE PROCEDURE core.process_purchase_orders(p_batch_id BIGINT)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  -- route invalid rows
+  INSERT INTO err.po_line_err(
+    batch_id, row_num, source_file, error_code, error_message,
+    po_number, vendorid, vendorname, po_date, expected_receipt_date, status,
+    line, sku, description, qtyordered, qtyreceived, unitpriceusd, warehouse, receiptref
+  )
+  SELECT
+    s.batch_id, s.row_num, s.source_file,
+    'VALIDATION',
+    concat_ws(' | ',
+      CASE WHEN s.po_number IS NULL OR btrim(s.po_number) = '' THEN 'Missing PO_Number' END,
+      CASE WHEN s.vendorid  IS NULL OR btrim(s.vendorid)  = '' THEN 'Missing VendorID' END,
+      CASE WHEN btrim(coalesce(s.po_date,'')) <> '' AND util.to_date_any(s.po_date) IS NULL THEN 'Invalid PO_Date' END,
+      CASE WHEN btrim(coalesce(s.expected_receipt_date,'')) <> '' AND util.to_date_any(s.expected_receipt_date) IS NULL THEN 'Invalid Expected_Receipt_Date' END,
+      CASE WHEN util.to_numeric(s.line) IS NULL THEN 'Invalid Line' END,
+      CASE WHEN s.sku IS NULL OR btrim(s.sku) = '' THEN 'Missing SKU' END,
+      CASE WHEN util.to_numeric(s.qtyordered) IS NULL THEN 'Invalid QtyOrdered' END,
+      CASE WHEN util.to_numeric(s.qtyordered) IS NOT NULL AND util.to_numeric(s.qtyordered) <= 0 THEN 'QtyOrdered must be > 0' END,
+      CASE WHEN btrim(coalesce(s.qtyreceived,'')) <> '' AND util.to_numeric(s.qtyreceived) IS NULL THEN 'Invalid QtyReceived' END,
+      CASE WHEN btrim(coalesce(s.unitpriceusd,'')) <> '' AND util.to_numeric(s.unitpriceusd) IS NULL THEN 'Invalid UnitPriceUSD' END,
+      CASE WHEN s.warehouse IS NULL OR btrim(s.warehouse) = '' THEN 'Missing Warehouse' END,
+      CASE WHEN NOT EXISTS (SELECT 1 FROM core.vendor v WHERE v.vendor_id = upper(btrim(s.vendorid))) THEN 'VendorID not found in core.vendor' END,
+      CASE WHEN NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.sku))) THEN 'SKU not found in core.item' END
+    ),
+    s.po_number, s.vendorid, s.vendorname, s.po_date, s.expected_receipt_date, s.status,
+    s.line, s.sku, s.description, s.qtyordered, s.qtyreceived, s.unitpriceusd, s.warehouse, s.receiptref
+  FROM stg.po_line_stage s
+  WHERE s.batch_id = p_batch_id
+    AND (
+      s.po_number IS NULL OR btrim(s.po_number) = ''
+      OR s.vendorid IS NULL OR btrim(s.vendorid) = ''
+      OR (btrim(coalesce(s.po_date,'')) <> '' AND util.to_date_any(s.po_date) IS NULL)
+      OR (btrim(coalesce(s.expected_receipt_date,'')) <> '' AND util.to_date_any(s.expected_receipt_date) IS NULL)
+      OR util.to_numeric(s.line) IS NULL
+      OR s.sku IS NULL OR btrim(s.sku) = ''
+      OR util.to_numeric(s.qtyordered) IS NULL
+      OR (util.to_numeric(s.qtyordered) IS NOT NULL AND util.to_numeric(s.qtyordered) <= 0)
+      OR (btrim(coalesce(s.qtyreceived,'')) <> '' AND util.to_numeric(s.qtyreceived) IS NULL)
+      OR (btrim(coalesce(s.unitpriceusd,'')) <> '' AND util.to_numeric(s.unitpriceusd) IS NULL)
+      OR s.warehouse IS NULL OR btrim(s.warehouse) = ''
+      OR NOT EXISTS (SELECT 1 FROM core.vendor v WHERE v.vendor_id = upper(btrim(s.vendorid)))
+      OR NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.sku)))
+    );
+
+  -- upsert headers from valid lines
+  INSERT INTO core.purchase_order_header(po_number, vendor_id, vendor_name, po_date, expected_receipt_date, status, updated_at)
+  SELECT DISTINCT
+    upper(btrim(s.po_number)),
+    upper(btrim(s.vendorid)),
+    NULLIF(btrim(s.vendorname), ''),
+    util.to_date_any(NULLIF(btrim(s.po_date), '')),
+    util.to_date_any(NULLIF(btrim(s.expected_receipt_date), '')),
+    CASE
+      WHEN s.status ILIKE 'rcvd%' OR s.status ILIKE 'received%' THEN 'RECEIVED'
+      WHEN s.status ILIKE 'open%' THEN 'OPEN'
+      WHEN s.status ILIKE 'partial%' THEN 'PARTIALLY_RECEIVED'
+      ELSE NULLIF(upper(btrim(s.status)), '')
+    END,
+    now()
+  FROM stg.po_line_stage s
+  WHERE s.batch_id = p_batch_id
+    AND NOT EXISTS (
+      SELECT 1 FROM err.po_line_err e
+      WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+    )
+  ON CONFLICT (po_number) DO UPDATE SET
+    vendor_id = EXCLUDED.vendor_id,
+    vendor_name = EXCLUDED.vendor_name,
+    po_date = EXCLUDED.po_date,
+    expected_receipt_date = EXCLUDED.expected_receipt_date,
+    status = EXCLUDED.status,
+    updated_at = now();
+
+  -- upsert lines
+  INSERT INTO core.purchase_order_line(
+    po_number, line, sku, description, qty_ordered, qty_received, unit_price_usd, warehouse, receipt_ref, updated_at
+  )
+  SELECT
+    upper(btrim(s.po_number)),
+    util.to_numeric(s.line)::int,
+    upper(btrim(s.sku)),
+    NULLIF(btrim(s.description), ''),
+    util.to_numeric(s.qtyordered),
+    util.to_numeric(NULLIF(btrim(s.qtyreceived), '')),
+    util.to_numeric(NULLIF(btrim(s.unitpriceusd), '')),
+    NULLIF(upper(btrim(s.warehouse)), ''),
+    NULLIF(btrim(s.receiptref), ''),
+    now()
+  FROM stg.po_line_stage s
+  WHERE s.batch_id = p_batch_id
+    AND NOT EXISTS (
+      SELECT 1 FROM err.po_line_err e
+      WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+    )
+  ON CONFLICT (po_number, line) DO UPDATE SET
+    sku = EXCLUDED.sku,
+    description = EXCLUDED.description,
+    qty_ordered = EXCLUDED.qty_ordered,
+    qty_received = EXCLUDED.qty_received,
+    unit_price_usd = EXCLUDED.unit_price_usd,
+    warehouse = EXCLUDED.warehouse,
+    receipt_ref = EXCLUDED.receipt_ref,
+    updated_at = now();
+
+  -- batch stats
+  WITH c AS (
+    SELECT
+      (SELECT count(*) FROM stg.po_line_stage WHERE batch_id = p_batch_id) AS in_cnt,
+      (SELECT count(*) FROM err.po_line_err  WHERE batch_id = p_batch_id) AS err_cnt
+  )
+  UPDATE ingest.batch b
+  SET rows_in = c.in_cnt,
+      rows_error = c.err_cnt,
+      rows_valid = c.in_cnt - c.err_cnt,
+      ended_at = now(),
+      status = CASE WHEN c.err_cnt > 0 THEN 'COMPLETED_WITH_ERRORS' ELSE 'SUCCESS' END
+  FROM c
+  WHERE b.batch_id = p_batch_id;
+
+END $$;
+
+-- ==========================================
+-- 3) SALES ORDERS (Header + Lines)
+-- ==========================================
+CREATE TABLE IF NOT EXISTS stg.so_line_stage (
+  batch_id BIGINT NOT NULL REFERENCES ingest.batch(batch_id),
+  row_num  INT NOT NULL,
+  source_file  TEXT NOT NULL,
+  source_sheet TEXT,
+  ingested_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  so_number TEXT,
+  customerid TEXT,
+  customername TEXT,
+  order_date TEXT,
+  promise_date TEXT,
+  status TEXT,
+  line TEXT,
+  sku TEXT,
+  description TEXT,
+  qtyordered TEXT,
+  qtyshipped TEXT,
+  unitpriceusd TEXT,
+  warehouse TEXT,
+  shipmentref TEXT,
+  invoiceref TEXT
+);
+
+CREATE TABLE IF NOT EXISTS err.so_line_err (
+  batch_id BIGINT NOT NULL,
+  row_num  INT NOT NULL,
+  source_file TEXT NOT NULL,
+  error_code TEXT NOT NULL,
+  error_message TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+
+  so_number TEXT,
+  customerid TEXT,
+  customername TEXT,
+  order_date TEXT,
+  promise_date TEXT,
+  status TEXT,
+  line TEXT,
+  sku TEXT,
+  description TEXT,
+  qtyordered TEXT,
+  qtyshipped TEXT,
+  unitpriceusd TEXT,
+  warehouse TEXT,
+  shipmentref TEXT,
+  invoiceref TEXT
+);
+
+CREATE TABLE IF NOT EXISTS core.sales_order_header (
+  so_number TEXT PRIMARY KEY,
+  customer_id TEXT NOT NULL,
+  customer_name TEXT,
+  order_date DATE,
+  promise_date DATE,
+  status TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS core.sales_order_line (
+  so_number TEXT NOT NULL REFERENCES core.sales_order_header(so_number) ON DELETE CASCADE,
+  line INT NOT NULL,
+  sku TEXT NOT NULL,
+  description TEXT,
+  qty_ordered NUMERIC NOT NULL,
+  qty_shipped NUMERIC,
+  unit_price_usd NUMERIC,
+  warehouse TEXT,
+  shipment_ref TEXT,
+  invoice_ref TEXT,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (so_number, line)
+);
+
+CREATE OR REPLACE PROCEDURE core.process_sales_orders(p_batch_id BIGINT)
+LANGUAGE plpgsql
+AS $$
+BEGIN
+  INSERT INTO err.so_line_err(
+    batch_id, row_num, source_file, error_code, error_message,
+    so_number, customerid, customername, order_date, promise_date, status,
+    line, sku, description, qtyordered, qtyshipped, unitpriceusd, warehouse, shipmentref, invoiceref
+  )
+  SELECT
+    s.batch_id, s.row_num, s.source_file,
+    'VALIDATION',
+    concat_ws(' | ',
+      CASE WHEN s.so_number IS NULL OR btrim(s.so_number) = '' THEN 'Missing SO_Number' END,
+      CASE WHEN s.customerid IS NULL OR btrim(s.customerid) = '' THEN 'Missing CustomerID' END,
+      CASE WHEN btrim(coalesce(s.order_date,'')) <> '' AND util.to_date_any(s.order_date) IS NULL THEN 'Invalid Order_Date' END,
+      CASE WHEN btrim(coalesce(s.promise_date,'')) <> '' AND util.to_date_any(s.promise_date) IS NULL THEN 'Invalid Promise_Date' END,
+      CASE WHEN util.to_numeric(s.line) IS NULL THEN 'Invalid Line' END,
+      CASE WHEN s.sku IS NULL OR btrim(s.sku) = '' THEN 'Missing SKU' END,
+      CASE WHEN util.to_numeric(s.qtyordered) IS NULL THEN 'Invalid QtyOrdered' END,
+      CASE WHEN util.to_numeric(s.qtyordered) IS NOT NULL AND util.to_numeric(s.qtyordered) <= 0 THEN 'QtyOrdered must be > 0' END,
+      CASE WHEN btrim(coalesce(s.qtyshipped,'')) <> '' AND util.to_numeric(s.qtyshipped) IS NULL THEN 'Invalid QtyShipped' END,
+      CASE WHEN btrim(coalesce(s.unitpriceusd,'')) <> '' AND util.to_numeric(s.unitpriceusd) IS NULL THEN 'Invalid UnitPriceUSD' END,
+      CASE WHEN s.warehouse IS NULL OR btrim(s.warehouse) = '' THEN 'Missing Warehouse' END,
+      CASE WHEN NOT EXISTS (SELECT 1 FROM core.customer c WHERE c.customer_id = upper(btrim(s.customerid))) THEN 'CustomerID not found in core.customer' END,
+      CASE WHEN NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.sku))) THEN 'SKU not found in core.item' END
+    ),
+    s.so_number, s.customerid, s.customername, s.order_date, s.promise_date, s.status,
+    s.line, s.sku, s.description, s.qtyordered, s.qtyshipped, s.unitpriceusd, s.warehouse, s.shipmentref, s.invoiceref
+  FROM stg.so_line_stage s
+  WHERE s.batch_id = p_batch_id
+    AND (
+      s.so_number IS NULL OR btrim(s.so_number) = ''
+      OR s.customerid IS NULL OR btrim(s.customerid) = ''
+      OR (btrim(coalesce(s.order_date,'')) <> '' AND util.to_date_any(s.order_date) IS NULL)
+      OR (btrim(coalesce(s.promise_date,'')) <> '' AND util.to_date_any(s.promise_date) IS NULL)
+      OR util.to_numeric(s.line) IS NULL
+      OR s.sku IS NULL OR btrim(s.sku) = ''
+      OR util.to_numeric(s.qtyordered) IS NULL
+      OR (util.to_numeric(s.qtyordered) IS NOT NULL AND util.to_numeric(s.qtyordered) <= 0)
+      OR (btrim(coalesce(s.qtyshipped,'')) <> '' AND util.to_numeric(s.qtyshipped) IS NULL)
+      OR (btrim(coalesce(s.unitpriceusd,'')) <> '' AND util.to_numeric(s.unitpriceusd) IS NULL)
+      OR s.warehouse IS NULL OR btrim(s.warehouse) = ''
+      OR NOT EXISTS (SELECT 1 FROM core.customer c WHERE c.customer_id = upper(btrim(s.customerid)))
+      OR NOT EXISTS (SELECT 1 FROM core.item i WHERE i.sku = upper(btrim(s.sku)))
+    );
+
+  -- upsert headers
+  INSERT INTO core.sales_order_header(so_number, customer_id, customer_name, order_date, promise_date, status, updated_at)
+  SELECT DISTINCT
+    upper(btrim(s.so_number)),
+    upper(btrim(s.customerid)),
+    NULLIF(btrim(s.customername), ''),
+    util.to_date_any(NULLIF(btrim(s.order_date), '')),
+    util.to_date_any(NULLIF(btrim(s.promise_date), '')),
+    CASE
+      WHEN s.status ILIKE 'partially shipped%' THEN 'PARTIALLY_SHIPPED'
+      WHEN s.status ILIKE 'shipped%' THEN 'SHIPPED'
+      WHEN s.status ILIKE 'open%' THEN 'OPEN'
+      WHEN s.status ILIKE 'invoiced%' THEN 'INVOICED'
+      ELSE NULLIF(upper(btrim(s.status)), '')
+    END,
+    now()
+  FROM stg.so_line_stage s
+  WHERE s.batch_id = p_batch_id
+    AND NOT EXISTS (
+      SELECT 1 FROM err.so_line_err e
+      WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+    )
+  ON CONFLICT (so_number) DO UPDATE SET
+    customer_id = EXCLUDED.customer_id,
+    customer_name = EXCLUDED.customer_name,
+    order_date = EXCLUDED.order_date,
+    promise_date = EXCLUDED.promise_date,
+    status = EXCLUDED.status,
+    updated_at = now();
+
+  -- upsert lines
+  INSERT INTO core.sales_order_line(
+    so_number, line, sku, description, qty_ordered, qty_shipped, unit_price_usd,
+    warehouse, shipment_ref, invoice_ref, updated_at
+  )
+  SELECT
+    upper(btrim(s.so_number)),
+    util.to_numeric(s.line)::int,
+    upper(btrim(s.sku)),
+    NULLIF(btrim(s.description), ''),
+    util.to_numeric(s.qtyordered),
+    util.to_numeric(NULLIF(btrim(s.qtyshipped), '')),
+    util.to_numeric(NULLIF(btrim(s.unitpriceusd), '')),
+    NULLIF(upper(btrim(s.warehouse)), ''),
+    NULLIF(btrim(s.shipmentref), ''),
+    NULLIF(btrim(s.invoiceref), ''),
+    now()
+  FROM stg.so_line_stage s
+  WHERE s.batch_id = p_batch_id
+    AND NOT EXISTS (
+      SELECT 1 FROM err.so_line_err e
+      WHERE e.batch_id = s.batch_id AND e.row_num = s.row_num
+    )
+  ON CONFLICT (so_number, line) DO UPDATE SET
+    sku = EXCLUDED.sku,
+    description = EXCLUDED.description,
+    qty_ordered = EXCLUDED.qty_ordered,
+    qty_shipped = EXCLUDED.qty_shipped,
+    unit_price_usd = EXCLUDED.unit_price_usd,
+    warehouse = EXCLUDED.warehouse,
+    shipment_ref = EXCLUDED.shipment_ref,
+    invoice_ref = EXCLUDED.invoice_ref,
+    updated_at = now();
+
+  -- batch stats
+  WITH c AS (
+    SELECT
+      (SELECT count(*) FROM stg.so_line_stage WHERE batch_id = p_batch_id) AS in_cnt,
+      (SELECT count(*) FROM err.so_line_err  WHERE batch_id = p_batch_id) AS err_cnt
+  )
+  UPDATE ingest.batch b
+  SET rows_in = c.in_cnt,
+      rows_error = c.err_cnt,
+      rows_valid = c.in_cnt - c.err_cnt,
+      ended_at = now(),
+      status = CASE WHEN c.err_cnt > 0 THEN 'COMPLETED_WITH_ERRORS' ELSE 'SUCCESS' END
+  FROM c
+  WHERE b.batch_id = p_batch_id;
+
+END $$;
