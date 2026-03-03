@@ -153,7 +153,8 @@ function Invoke-IngestBat([string]$PackName, [string]$FilePath) {
   $startTime = Get-Date
 
   $cmdLine = "`"$bat`" $PackName `"$FilePath`""
-  & cmd.exe /c $cmdLine
+  $out = & cmd.exe /c $cmdLine 2>&1
+  if ($out) { $out | ForEach-Object { Write-Host $_ } }
   $exit = $LASTEXITCODE
 
   if ($exit -ne 0) {
@@ -210,7 +211,8 @@ function Invoke-OdooSync {
   }
 
   Write-Host "`nRunning Odoo sync (entities: $entityChoice)..." -ForegroundColor Cyan
-  & $venvPy $odooSyncPy --config $ini --entities $entityChoice
+  $out = & $venvPy $odooSyncPy --config $ini --entities $entityChoice 2>&1
+  if ($out) { $out | ForEach-Object { Write-Host $_ } }
   $exit = $LASTEXITCODE
 
   if ($exit -ne 0) {

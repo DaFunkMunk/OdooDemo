@@ -7,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import psycopg2
 
-SUPPORTED_ENTITIES = ("partners", "items")
+SUPPORTED_ENTITIES = ("partners", "items", "inventory", "po", "so", "bom")
 
 
 def load_ini(path: str) -> configparser.ConfigParser:
@@ -72,6 +72,47 @@ def parse_entities_arg(raw: str) -> List[str]:
             seen.add(e)
             out.append(e)
     return out
+
+
+def to_float_or(value: Any, default: float) -> float:
+    if value is None:
+        return default
+    try:
+        return float(value)
+    except Exception:
+        return default
+
+
+def date_to_str(value: Any) -> Optional[str]:
+    if value is None:
+        return None
+    if isinstance(value, dt.datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, dt.date):
+        return value.strftime("%Y-%m-%d")
+    return str(value)
+
+
+def model_exists(models, db, uid, pw, model: str) -> bool:
+    cnt = models.execute_kw(db, uid, pw, "ir.model", "search_count", [[("model", "=", model)]])
+    return bool(cnt)
+
+
+def module_states(models, db, uid, pw, module_names: List[str]) -> Dict[str, str]:
+    rows = models.execute_kw(
+        db, uid, pw, "ir.module.module", "search_read",
+        [[("name", "in", module_names)]],
+        {"fields": ["name", "state"], "limit": len(module_names)},
+    )
+    states = {r["name"]: r["state"] for r in rows}
+    for m in module_names:
+        states.setdefault(m, "unknown")
+    return states
+
+
+def is_none_marshaled_fault(exc: Exception) -> bool:
+    txt = str(exc)
+    return "cannot marshal None unless allow_none is enabled" in txt
 
 
 # ----------------------------
@@ -222,6 +263,74 @@ def upsert_product(models, db, uid, pw, sku: str, vals_template: Dict[str, Any])
     return "CREATE", -1
 
 
+def find_partner_by_ref(models, db, uid, pw, ref: str) -> Optional[int]:
+    rows = odoo_search_read(models, db, uid, pw, "res.partner", [("ref", "=", ref)], ["id"])
+    return rows[0]["id"] if rows else None
+
+
+def find_product_by_sku(models, db, uid, pw, sku: str) -> Optional[Dict[str, Any]]:
+    rows = odoo_search_read(
+        models, db, uid, pw, "product.product", [("default_code", "=", sku)],
+        ["id", "default_code", "uom_id", "product_tmpl_id", "is_storable"],
+    )
+    return rows[0] if rows else None
+
+
+def ensure_storable(models, db, uid, pw, product: Dict[str, Any]) -> None:
+    if product.get("is_storable"):
+        return
+    tmpl_id = product["product_tmpl_id"][0]
+    odoo_write(models, db, uid, pw, "product.template", [tmpl_id], {"is_storable": True})
+
+
+def first_warehouse_info(models, db, uid, pw) -> Optional[Dict[str, Any]]:
+    rows = odoo_search_read(models, db, uid, pw, "stock.warehouse", [], ["id", "name", "code", "lot_stock_id", "company_id"])
+    return rows[0] if rows else None
+
+
+def get_or_create_internal_location(
+    models, db, uid, pw, parent_location_id: int, company_id: Optional[int], warehouse_code: str, location_code: str
+) -> int:
+    wh_name = f"SYNC-{warehouse_code}"
+    rows = odoo_search_read(
+        models, db, uid, pw, "stock.location",
+        [("name", "=", wh_name), ("usage", "=", "internal"), ("location_id", "=", parent_location_id)],
+        ["id"],
+    )
+    if rows:
+        wh_loc_id = rows[0]["id"]
+    else:
+        vals = {"name": wh_name, "usage": "internal", "location_id": parent_location_id}
+        if company_id:
+            vals["company_id"] = company_id
+        wh_loc_id = odoo_create(models, db, uid, pw, "stock.location", vals)
+
+    child_name = location_code
+    rows = odoo_search_read(
+        models, db, uid, pw, "stock.location",
+        [("name", "=", child_name), ("usage", "=", "internal"), ("location_id", "=", wh_loc_id)],
+        ["id"],
+    )
+    if rows:
+        return rows[0]["id"]
+
+    vals = {"name": child_name, "usage": "internal", "location_id": wh_loc_id}
+    if company_id:
+        vals["company_id"] = company_id
+    return odoo_create(models, db, uid, pw, "stock.location", vals)
+
+
+def get_or_create_lot(models, db, uid, pw, lot_name: str, product_id: int) -> int:
+    rows = odoo_search_read(
+        models, db, uid, pw, "stock.lot",
+        [("name", "=", lot_name), ("product_id", "=", product_id)],
+        ["id"],
+    )
+    if rows:
+        return rows[0]["id"]
+    return odoo_create(models, db, uid, pw, "stock.lot", {"name": lot_name, "product_id": product_id})
+
+
 # ----------------------------
 # Entity syncs from core.*
 # ----------------------------
@@ -368,6 +477,353 @@ def sync_items(pg, models, db, uid, pw, allowed_product_types: List[str]) -> Dic
     return item_stats
 
 
+def sync_inventory(pg, models, db, uid, pw) -> Dict[str, Any]:
+    stats = init_stats("inventory")
+
+    wh = first_warehouse_info(models, db, uid, pw)
+    if not wh or not wh.get("lot_stock_id"):
+        stats["failed"] += 1
+        raise RuntimeError("No stock warehouse with lot_stock_id found in Odoo.")
+    parent_stock_loc = wh["lot_stock_id"][0]
+    company_id = wh["company_id"][0] if wh.get("company_id") else None
+
+    with pg.cursor() as cur:
+        cur.execute(
+            """
+            SELECT warehouse, location, sku, lot_or_serial, qty_on_hand, updated_at
+            FROM core.inventory_on_hand
+            ORDER BY warehouse, location, sku, lot_or_serial
+            """
+        )
+        rows = cur.fetchall()
+
+    for warehouse, location, sku, lot_or_serial, qty_on_hand, updated_at in rows:
+        key = f"{warehouse}|{location}|{sku}|{lot_or_serial or ''}"
+        stats["total"] += 1
+        if should_skip(pg, "inventory", key, updated_at):
+            insert_log(pg, "inventory", key, "SKIP", "SKIPPED", "stock.quant", None, "No changes since last sync", updated_at)
+            stats["skipped"] += 1
+            continue
+
+        try:
+            product = find_product_by_sku(models, db, uid, pw, str(sku))
+            if not product:
+                raise ValueError(f"SKU not found in Odoo: {sku}")
+            ensure_storable(models, db, uid, pw, product)
+
+            loc_id = get_or_create_internal_location(
+                models, db, uid, pw, parent_stock_loc, company_id, str(warehouse), str(location)
+            )
+
+            lot_id = None
+            lot_text = (str(lot_or_serial).strip() if lot_or_serial is not None else "")
+            if lot_text:
+                lot_id = get_or_create_lot(models, db, uid, pw, lot_text, product["id"])
+
+            domain = [("product_id", "=", product["id"]), ("location_id", "=", loc_id)]
+            domain.append(("lot_id", "=", lot_id if lot_id else False))
+            existing = odoo_search_read(models, db, uid, pw, "stock.quant", domain, ["id"])
+            inv_qty = to_float_or(qty_on_hand, 0.0)
+
+            action = "CREATE"
+            if existing:
+                quant_id = existing[0]["id"]
+                odoo_write(
+                    models, db, uid, pw, "stock.quant", [quant_id],
+                    {"inventory_quantity": inv_qty, "inventory_quantity_set": True},
+                )
+                action = "UPDATE"
+            else:
+                vals = {"product_id": product["id"], "location_id": loc_id, "inventory_quantity": inv_qty}
+                if lot_id:
+                    vals["lot_id"] = lot_id
+                quant_id = odoo_create(models, db, uid, pw, "stock.quant", vals)
+
+            try:
+                models.execute_kw(db, uid, pw, "stock.quant", "action_apply_inventory", [[quant_id]])
+            except Exception as apply_ex:
+                # Odoo 19 XML-RPC may apply successfully but fail marshaling a None return value.
+                if not is_none_marshaled_fault(apply_ex):
+                    raise
+
+            upsert_state(pg, "inventory", key, "stock.quant", quant_id, updated_at, "SUCCESS", action)
+            insert_log(pg, "inventory", key, action, "SUCCESS", "stock.quant", quant_id, None, updated_at)
+            if action == "CREATE":
+                stats["created"] += 1
+            else:
+                stats["updated"] += 1
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            upsert_state(pg, "inventory", key, "stock.quant", None, updated_at, "FAILED", msg)
+            insert_log(pg, "inventory", key, "FAIL", "FAILED", "stock.quant", None, msg, updated_at)
+            stats["failed"] += 1
+
+    return stats
+
+
+def sync_purchase_orders(pg, models, db, uid, pw) -> Dict[str, Any]:
+    stats = init_stats("po")
+
+    with pg.cursor() as cur:
+        cur.execute(
+            """
+            SELECT po_number, vendor_id, vendor_name, po_date, expected_receipt_date, status, updated_at
+            FROM core.purchase_order_header
+            ORDER BY po_number
+            """
+        )
+        headers = cur.fetchall()
+
+    for po_number, vendor_id, vendor_name, po_date, expected_receipt_date, status, updated_at in headers:
+        key = str(po_number)
+        stats["total"] += 1
+        if should_skip(pg, "po", key, updated_at):
+            insert_log(pg, "po", key, "SKIP", "SKIPPED", "purchase.order", None, "No changes since last sync", updated_at)
+            stats["skipped"] += 1
+            continue
+
+        try:
+            partner_id = find_partner_by_ref(models, db, uid, pw, str(vendor_id))
+            if not partner_id:
+                raise ValueError(f"Vendor not found in Odoo by ref: {vendor_id}")
+
+            with pg.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT line, sku, description, qty_ordered, unit_price_usd
+                    FROM core.purchase_order_line
+                    WHERE po_number = %s
+                    ORDER BY line
+                    """,
+                    (po_number,),
+                )
+                lines = cur.fetchall()
+
+            line_cmds: List[List[Any]] = [[5, 0, 0]]
+            planned_dt = date_to_str(expected_receipt_date) or date_to_str(po_date) or date_to_str(updated_at)
+            for line_no, sku, description, qty_ordered, unit_price_usd in lines:
+                product = find_product_by_sku(models, db, uid, pw, str(sku))
+                if not product:
+                    raise ValueError(f"SKU not found in Odoo: {sku}")
+                uom_id = product["uom_id"][0] if product.get("uom_id") else False
+                line_vals = {
+                    "product_id": product["id"],
+                    "name": description or str(sku),
+                    "product_qty": to_float_or(qty_ordered, 0.0),
+                    "price_unit": to_float_or(unit_price_usd, 0.0),
+                }
+                if uom_id:
+                    line_vals["product_uom_id"] = uom_id
+                if planned_dt:
+                    line_vals["date_planned"] = planned_dt
+                line_cmds.append([0, 0, line_vals])
+
+            vals = {
+                "partner_id": partner_id,
+                "origin": str(po_number),
+                "partner_ref": str(po_number),
+                "order_line": line_cmds,
+            }
+            if date_to_str(po_date):
+                vals["date_order"] = date_to_str(po_date)
+
+            existing = odoo_search_read(models, db, uid, pw, "purchase.order", [("origin", "=", str(po_number))], ["id"])
+            if existing:
+                order_id = existing[0]["id"]
+                odoo_write(models, db, uid, pw, "purchase.order", [order_id], vals)
+                action = "UPDATE"
+            else:
+                order_id = odoo_create(models, db, uid, pw, "purchase.order", vals)
+                action = "CREATE"
+
+            upsert_state(pg, "po", key, "purchase.order", order_id, updated_at, "SUCCESS", action)
+            insert_log(pg, "po", key, action, "SUCCESS", "purchase.order", order_id, None, updated_at)
+            if action == "CREATE":
+                stats["created"] += 1
+            else:
+                stats["updated"] += 1
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            upsert_state(pg, "po", key, "purchase.order", None, updated_at, "FAILED", msg)
+            insert_log(pg, "po", key, "FAIL", "FAILED", "purchase.order", None, msg, updated_at)
+            stats["failed"] += 1
+
+    return stats
+
+
+def sync_sales_orders(pg, models, db, uid, pw) -> Dict[str, Any]:
+    stats = init_stats("so")
+
+    with pg.cursor() as cur:
+        cur.execute(
+            """
+            SELECT so_number, customer_id, customer_name, order_date, promise_date, status, updated_at
+            FROM core.sales_order_header
+            ORDER BY so_number
+            """
+        )
+        headers = cur.fetchall()
+
+    for so_number, customer_id, customer_name, order_date, promise_date, status, updated_at in headers:
+        key = str(so_number)
+        stats["total"] += 1
+        if should_skip(pg, "so", key, updated_at):
+            insert_log(pg, "so", key, "SKIP", "SKIPPED", "sale.order", None, "No changes since last sync", updated_at)
+            stats["skipped"] += 1
+            continue
+
+        try:
+            partner_id = find_partner_by_ref(models, db, uid, pw, str(customer_id))
+            if not partner_id:
+                raise ValueError(f"Customer not found in Odoo by ref: {customer_id}")
+
+            with pg.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT line, sku, description, qty_ordered, unit_price_usd
+                    FROM core.sales_order_line
+                    WHERE so_number = %s
+                    ORDER BY line
+                    """,
+                    (so_number,),
+                )
+                lines = cur.fetchall()
+
+            line_cmds: List[List[Any]] = [[5, 0, 0]]
+            for line_no, sku, description, qty_ordered, unit_price_usd in lines:
+                product = find_product_by_sku(models, db, uid, pw, str(sku))
+                if not product:
+                    raise ValueError(f"SKU not found in Odoo: {sku}")
+                uom_id = product["uom_id"][0] if product.get("uom_id") else False
+                line_vals = {
+                    "product_id": product["id"],
+                    "name": description or str(sku),
+                    "product_uom_qty": to_float_or(qty_ordered, 0.0),
+                    "price_unit": to_float_or(unit_price_usd, 0.0),
+                }
+                if uom_id:
+                    line_vals["product_uom_id"] = uom_id
+                line_cmds.append([0, 0, line_vals])
+
+            vals = {
+                "partner_id": partner_id,
+                "origin": str(so_number),
+                "client_order_ref": str(so_number),
+                "order_line": line_cmds,
+            }
+            if date_to_str(order_date):
+                vals["date_order"] = date_to_str(order_date)
+            if date_to_str(promise_date):
+                vals["validity_date"] = date_to_str(promise_date)
+
+            existing = odoo_search_read(models, db, uid, pw, "sale.order", [("origin", "=", str(so_number))], ["id"])
+            if existing:
+                order_id = existing[0]["id"]
+                odoo_write(models, db, uid, pw, "sale.order", [order_id], vals)
+                action = "UPDATE"
+            else:
+                order_id = odoo_create(models, db, uid, pw, "sale.order", vals)
+                action = "CREATE"
+
+            upsert_state(pg, "so", key, "sale.order", order_id, updated_at, "SUCCESS", action)
+            insert_log(pg, "so", key, action, "SUCCESS", "sale.order", order_id, None, updated_at)
+            if action == "CREATE":
+                stats["created"] += 1
+            else:
+                stats["updated"] += 1
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            upsert_state(pg, "so", key, "sale.order", None, updated_at, "FAILED", msg)
+            insert_log(pg, "so", key, "FAIL", "FAILED", "sale.order", None, msg, updated_at)
+            stats["failed"] += 1
+
+    return stats
+
+
+def sync_bom(pg, models, db, uid, pw, bom_type_options: List[str]) -> Dict[str, Any]:
+    stats = init_stats("bom")
+    bom_type = "normal" if "normal" in bom_type_options else (bom_type_options[0] if bom_type_options else False)
+
+    with pg.cursor() as cur:
+        cur.execute(
+            """
+            SELECT bom_id, parent_sku, revision, updated_at
+            FROM core.bom_header
+            ORDER BY bom_id
+            """
+        )
+        headers = cur.fetchall()
+
+    for bom_id, parent_sku, revision, updated_at in headers:
+        key = f"{parent_sku}|{revision}"
+        stats["total"] += 1
+        if should_skip(pg, "bom", key, updated_at):
+            insert_log(pg, "bom", key, "SKIP", "SKIPPED", "mrp.bom", None, "No changes since last sync", updated_at)
+            stats["skipped"] += 1
+            continue
+
+        try:
+            parent = find_product_by_sku(models, db, uid, pw, str(parent_sku))
+            if not parent:
+                raise ValueError(f"Parent SKU not found in Odoo: {parent_sku}")
+
+            with pg.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT line_num, component_sku, component_qty
+                    FROM core.bom_line
+                    WHERE bom_id = %s
+                    ORDER BY line_num
+                    """,
+                    (bom_id,),
+                )
+                lines = cur.fetchall()
+
+            line_cmds: List[List[Any]] = [[5, 0, 0]]
+            for line_num, component_sku, component_qty in lines:
+                comp = find_product_by_sku(models, db, uid, pw, str(component_sku))
+                if not comp:
+                    raise ValueError(f"Component SKU not found in Odoo: {component_sku}")
+                uom_id = comp["uom_id"][0] if comp.get("uom_id") else False
+                vals = {"product_id": comp["id"], "product_qty": to_float_or(component_qty, 0.0)}
+                if uom_id:
+                    vals["product_uom_id"] = uom_id
+                line_cmds.append([0, 0, vals])
+
+            code = f"{parent_sku}:{revision}"
+            vals = {
+                "code": code,
+                "product_tmpl_id": parent["product_tmpl_id"][0],
+                "product_qty": 1.0,
+                "bom_line_ids": line_cmds,
+            }
+            if bom_type:
+                vals["type"] = bom_type
+
+            existing = odoo_search_read(models, db, uid, pw, "mrp.bom", [("code", "=", code)], ["id"])
+            if existing:
+                rec_id = existing[0]["id"]
+                odoo_write(models, db, uid, pw, "mrp.bom", [rec_id], vals)
+                action = "UPDATE"
+            else:
+                rec_id = odoo_create(models, db, uid, pw, "mrp.bom", vals)
+                action = "CREATE"
+
+            upsert_state(pg, "bom", key, "mrp.bom", rec_id, updated_at, "SUCCESS", action)
+            insert_log(pg, "bom", key, action, "SUCCESS", "mrp.bom", rec_id, None, updated_at)
+            if action == "CREATE":
+                stats["created"] += 1
+            else:
+                stats["updated"] += 1
+        except Exception as e:
+            msg = f"{type(e).__name__}: {e}"
+            upsert_state(pg, "bom", key, "mrp.bom", None, updated_at, "FAILED", msg)
+            insert_log(pg, "bom", key, "FAIL", "FAILED", "mrp.bom", None, msg, updated_at)
+            stats["failed"] += 1
+
+    return stats
+
+
 def main():
     ap = argparse.ArgumentParser(description="Production-style sync: core.* -> Odoo via XML-RPC")
     ap.add_argument("--config", help="Path to ingest.ini")
@@ -389,14 +845,45 @@ def main():
     url, db, uid, pw, models = odoo_connect(cfg)
     partner_fields = get_model_fields(models, db, uid, pw, "res.partner")
     product_type_values = get_selection_values(models, db, uid, pw, "product.template", "type")
+    bom_type_values: List[str] = []
+    if model_exists(models, db, uid, pw, "mrp.bom"):
+        bom_type_values = get_selection_values(models, db, uid, pw, "mrp.bom", "type")
+
+    mod_states = module_states(models, db, uid, pw, ["stock", "purchase", "sale_management", "mrp"])
 
     print(f"Odoo URL: {url}")
     print(f"Odoo DB : {db}")
     print(f"Entities: {entities}\n")
     print(f"Detected partner rank fields: customer_rank={'customer_rank' in partner_fields}, supplier_rank={'supplier_rank' in partner_fields}")
     print(f"Detected product.template.type values: {product_type_values}\n")
+    print(
+        "Module states: "
+        f"stock={mod_states.get('stock')}, purchase={mod_states.get('purchase')}, "
+        f"sale_management={mod_states.get('sale_management')}, mrp={mod_states.get('mrp')}\n"
+    )
 
     summaries: List[Dict[str, Any]] = []
+    preflight_errors: List[str] = []
+
+    required_models = {
+        "partners": ["res.partner"],
+        "items": ["product.template", "product.product"],
+        "inventory": ["stock.quant", "stock.location", "stock.warehouse"],
+        "po": ["purchase.order", "purchase.order.line"],
+        "so": ["sale.order", "sale.order.line"],
+        "bom": ["mrp.bom", "mrp.bom.line"],
+    }
+    for ent in entities:
+        missing = [m for m in required_models.get(ent, []) if not model_exists(models, db, uid, pw, m)]
+        if missing:
+            preflight_errors.append(f"{ent}: missing Odoo model(s): {', '.join(missing)}")
+
+    if preflight_errors:
+        print("Preflight checks failed:")
+        for e in preflight_errors:
+            print(f"  - {e}")
+        print("\nInstall missing Odoo apps (Purchase, Sales, Manufacturing) and retry.")
+        raise SystemExit(1)
 
     try:
         if "partners" in entities:
@@ -408,6 +895,26 @@ def main():
             print("Syncing items (products) ...")
             summaries.append(sync_items(pg, models, db, uid, pw, product_type_values))
             print("Items sync complete.\n")
+
+        if "inventory" in entities:
+            print("Syncing inventory on hand ...")
+            summaries.append(sync_inventory(pg, models, db, uid, pw))
+            print("Inventory sync complete.\n")
+
+        if "po" in entities:
+            print("Syncing purchase orders ...")
+            summaries.append(sync_purchase_orders(pg, models, db, uid, pw))
+            print("Purchase order sync complete.\n")
+
+        if "so" in entities:
+            print("Syncing sales orders ...")
+            summaries.append(sync_sales_orders(pg, models, db, uid, pw))
+            print("Sales order sync complete.\n")
+
+        if "bom" in entities:
+            print("Syncing BOMs ...")
+            summaries.append(sync_bom(pg, models, db, uid, pw, bom_type_values))
+            print("BOM sync complete.\n")
 
         print("Sync summary:")
         total_failed = 0
